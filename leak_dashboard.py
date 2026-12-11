@@ -32,8 +32,9 @@ st.markdown(
         background-color: #f8fafc !important;
       }
 
-      .block-container {
-        padding-top: 1.4rem !important;
+      .block-container,
+      .stMainBlockContainer {
+        padding-top: 3.5rem !important;
         padding-bottom: 2rem !important;
         max-width: 1360px !important;
       }
@@ -59,10 +60,15 @@ st.markdown(
         border-radius: 8px !important;
         font-weight: 600 !important;
       }
-      .stButton > button[kind="primary"] {
+      .stButton > button[kind="primary"],
+      .stButton > button[data-testid="stBaseButton-primary"] {
         background-color: #2563eb !important;
         color: #ffffff !important;
         border-color: #2563eb !important;
+      }
+      .stButton > button[kind="primary"] p,
+      .stButton > button[data-testid="stBaseButton-primary"] p {
+        color: #ffffff !important;
       }
       .stButton > button:hover {
         border-color: #2563eb !important;
