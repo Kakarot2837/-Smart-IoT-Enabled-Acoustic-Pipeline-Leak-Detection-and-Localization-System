@@ -26,12 +26,10 @@ TRAIN_SECONDS = 20.0
 HISTORY_MAX_ROWS = 80
 TDOA_WINDOW_ROWS = 8
 TAP_ZONE_LOCK_RATIO = 0.80
-FAST_CONFIRM_FRAMES = 2
-CLEAR_LEAK_FRAMES = 2
-BASELINE_MISMATCH_DB = 10.0
-JITTER_WINDOW_ROWS = 8
-DEFAULT_MAX_SPEECH_JITTER = 2.5
-SPEECH_HISS_VOICE_RATIO_FACTOR = 0.85
+CHOP_WINDOW_ROWS = 6
+RF_SMOOTH_WINDOW = 3
+CLEAR_NORMAL_FRAMES = 2
+DEFAULT_SMOOTH_WINDOW = 3
 
 FEATURES = ["PZT1", "PZT2", "MIC_RMS", "dB", "Mid_Hz", "Hiss_Hz"]
 ALL_COLS = FEATURES + ["TDOA_us", "Corr"]
@@ -39,33 +37,29 @@ MIN_FEATURE_STD = np.array([1.5, 1.5, 5.0, 0.5, 1.5, 1.5])
 
 SENSITIVITY_PRESETS = {
     "Ultra (Micro-Leaks)": {
-        "margin": 0.8,
+        "margin": 0.9,
         "min_db_rise": 1.2,
-        "min_freq_pct": 0.10,
-        "mic_persist_frames": 6,
+        "mic_persist": 2,
         "rf_thresh": 0.45,
-        "smooth_window": 4,
+        "max_chop": 3.0,
     },
     "High (Small Leaks)": {
-        "margin": 1.1,
-        "min_db_rise": 2.0,
-        "min_freq_pct": 0.15,
-        "mic_persist_frames": 7,
-        "rf_thresh": 0.55,
-        "smooth_window": 4,
+        "margin": 1.2,
+        "min_db_rise": 1.8,
+        "mic_persist": 3,
+        "rf_thresh": 0.52,
+        "max_chop": 2.4,
     },
     "Balanced (Noisy Room)": {
         "margin": 1.6,
-        "min_db_rise": 3.0,
-        "min_freq_pct": 0.25,
-        "mic_persist_frames": 9,
+        "min_db_rise": 2.8,
+        "mic_persist": 5,
         "rf_thresh": 0.60,
-        "smooth_window": 5,
+        "max_chop": 1.8,
     },
 }
-DEFAULT_SENSITIVITY_MODE = "Ultra (Micro-Leaks)"
+DEFAULT_SENSITIVITY_MODE = "High (Small Leaks)"
 
-# Backward-compatible regex supporting Hiss(1-4kHz), Hiss(3.5-7.5kHz), and optional TDOA
 LINE_PATTERN = re.compile(
     r"PZT1\(32\):\s*([\d.]+)\s*\|\s*PZT2\(34\):\s*([\d.]+)\s*\|\|\s*"
     r"MIC_RMS:\s*([\d.]+)\s*\|\s*dB:\s*([\d.]+)\s*\|\s*"
@@ -76,7 +70,7 @@ LINE_PATTERN = re.compile(
 
 def init_session_state() -> None:
     """Initialize persistent dashboard session state once."""
-    ultra = SENSITIVITY_PRESETS[DEFAULT_SENSITIVITY_MODE]
+    preset = SENSITIVITY_PRESETS[DEFAULT_SENSITIVITY_MODE]
     defaults = {
         "ser": None,
         "com_port": DEFAULT_COM_PORT,
@@ -87,27 +81,29 @@ def init_session_state() -> None:
         "train_start": 0.0,
         "normal_data": [],
         "leak_data": [],
-        "iso_model": None,
         "rf_model": None,
         "auto_thresholds": None,
-        "leak_active": False,
-        "leak_streak": 0,
-        "mic_leak_streak": 0,
-        "normal_streak": 0,
+        "rf_prob_history": [],
+        "is_leaking": False,
+        "rf_streak": 0,
+        "cross_streak": 0,
+        "pzt_streak": 0,
+        "mic_streak": 0,
+        "clear_streak": 0,
         "last_leak_reasons": "",
+        "mic_dead": False,
         "last_valid_x_cm": SENSOR_32_CM,
         "s32_cm": SENSOR_32_CM,
         "s34_cm": SENSOR_34_CM,
         "wave_speed_ms": PVC_WAVE_SPEED_MS,
         "corr_gate": DEFAULT_CORR_GATE,
+        "smooth_window": DEFAULT_SMOOTH_WINDOW,
         "sensitivity_mode": DEFAULT_SENSITIVITY_MODE,
-        "margin": ultra["margin"],
-        "min_db_rise": ultra["min_db_rise"],
-        "min_freq_pct": ultra["min_freq_pct"],
-        "mic_persist_frames": ultra["mic_persist_frames"],
-        "max_speech_jitter": DEFAULT_MAX_SPEECH_JITTER,
-        "rf_thresh": ultra["rf_thresh"],
-        "smooth_window": ultra["smooth_window"],
+        "margin": preset["margin"],
+        "min_db_rise": preset["min_db_rise"],
+        "mic_persist": preset["mic_persist"],
+        "rf_thresh": preset["rf_thresh"],
+        "max_chop": preset["max_chop"],
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -115,30 +111,32 @@ def init_session_state() -> None:
 
 
 def apply_sensitivity_preset() -> None:
-    """Update tuning sliders whenever the user picks a Sensitivity Mode preset."""
+    """Sync manual override sliders when the user changes Sensitivity Mode."""
     preset = SENSITIVITY_PRESETS[st.session_state.sensitivity_mode]
     for key, val in preset.items():
         st.session_state[key] = val
 
 
 def reset_calibration() -> None:
-    """Clear calibration buffers, trained models, and persistence counters."""
+    """Clear calibration buffers, models, and all detection hysteresis counters."""
     st.session_state.normal_data = []
     st.session_state.leak_data = []
-    st.session_state.iso_model = None
     st.session_state.rf_model = None
     st.session_state.auto_thresholds = None
     st.session_state.train_mode = None
-    st.session_state.leak_active = False
-    st.session_state.leak_streak = 0
-    st.session_state.mic_leak_streak = 0
-    st.session_state.normal_streak = 0
+    st.session_state.rf_prob_history = []
+    st.session_state.is_leaking = False
+    st.session_state.rf_streak = 0
+    st.session_state.cross_streak = 0
+    st.session_state.pzt_streak = 0
+    st.session_state.mic_streak = 0
+    st.session_state.clear_streak = 0
     st.session_state.last_leak_reasons = ""
     st.session_state.last_valid_x_cm = float(st.session_state.s32_cm)
 
 
 def render_sidebar() -> None:
-    """Render native Streamlit sidebar for serial connection, training, and voice filtering."""
+    """Render native Streamlit sidebar for serial connection, training, and tuning."""
     is_connected = st.session_state.ser is not None and st.session_state.ser.is_open
 
     with st.sidebar:
@@ -184,6 +182,11 @@ def render_sidebar() -> None:
         if st.session_state.conn_error:
             st.error(st.session_state.conn_error)
 
+        if st.session_state.mic_dead:
+            st.warning(
+                "Mic reading 0.0 - running in PZT vibration mode; check INMP441 wiring"
+            )
+
         st.divider()
         st.header("20-Sec ML Calibration")
         if st.button("1. Train Normal (20s)", width="stretch"):
@@ -194,6 +197,7 @@ def render_sidebar() -> None:
         if st.button("2. Train Leak (20s)", width="stretch"):
             st.session_state.leak_data = []
             st.session_state.rf_model = None
+            st.session_state.rf_prob_history = []
             st.session_state.train_mode = "leak"
             st.session_state.train_start = time.time()
 
@@ -201,20 +205,19 @@ def render_sidebar() -> None:
             reset_calibration()
 
         st.divider()
-        st.header("Sensitivity & Voice Filtering")
+        st.header("Sensitivity & Speech Filter")
         st.selectbox(
             "Sensitivity Mode",
             options=list(SENSITIVITY_PRESETS.keys()),
             key="sensitivity_mode",
             on_change=apply_sensitivity_preset,
         )
-        st.slider("Motor Noise Margin (sigma)", 0.4, 3.5, step=0.1, key="margin")
+        st.slider("Motor Noise Margin (sigma)", 0.5, 3.5, step=0.1, key="margin")
         st.slider("Min Mic dB Rise", 0.5, 6.0, step=0.1, key="min_db_rise")
-        st.slider("Min Freq Band Rise (ratio)", 0.05, 0.50, step=0.05, key="min_freq_pct")
-        st.slider("Smoothing Window (frames)", 1, 10, step=1, key="smooth_window")
-        st.slider("Max Speech Jitter (dB std)", 1.0, 6.0, step=0.2, key="max_speech_jitter")
-        st.slider("Mic Persistence Frames", 2, 12, step=1, key="mic_persist_frames")
-        st.slider("RF Leak Probability Cutoff", 0.30, 0.85, step=0.05, key="rf_thresh")
+        st.slider("Mic Persistence Frames", 2, 10, step=1, key="mic_persist")
+        st.slider("RF Leak Probability Cutoff", 0.30, 0.85, step=0.02, key="rf_thresh")
+        st.slider("Max Speech Choppiness (dB)", 0.5, 6.0, step=0.1, key="max_chop")
+        st.slider("Smoothing Window (frames)", 1, 8, step=1, key="smooth_window")
 
         st.divider()
         st.header("Pipe Sensor Geometry")
@@ -251,15 +254,11 @@ def read_all_packets(ser) -> list[list[float]]:
 
 
 def fit_models() -> None:
-    """Lazy-import scikit-learn and fit Median+MAD baseline and optional RandomForest."""
-    from sklearn.ensemble import IsolationForest, RandomForestClassifier
+    """Compute spike-proof Median+MAD stats and lazy-fit RandomForestClassifier."""
+    from sklearn.ensemble import RandomForestClassifier
 
     if len(st.session_state.normal_data) >= 10:
         x_norm = np.array(st.session_state.normal_data)
-        iso = IsolationForest(contamination=0.03, random_state=42)
-        iso.fit(x_norm)
-        st.session_state.iso_model = iso
-
         median = np.median(x_norm, axis=0)
         mad = np.median(np.abs(x_norm - median), axis=0)
         robust_sigma = np.maximum(1.4826 * mad, MIN_FEATURE_STD)
@@ -275,7 +274,12 @@ def fit_models() -> None:
         x_leak = np.array(st.session_state.leak_data)
         x_all = np.vstack([x_norm, x_leak])
         y_all = np.array([0] * len(x_norm) + [1] * len(x_leak))
-        rf = RandomForestClassifier(n_estimators=100, max_depth=6, random_state=42)
+        rf = RandomForestClassifier(
+            n_estimators=120,
+            max_depth=6,
+            class_weight="balanced",
+            random_state=42,
+        )
         rf.fit(x_all, y_all)
         st.session_state.rf_model = rf
 
@@ -347,193 +351,176 @@ def compute_spatial(history_df: pd.DataFrame, latest_row: pd.Series, hiss_over: 
     }
 
 
-def evaluate_feature_triggers(latest: pd.Series) -> dict:
-    """Compute per-feature Median+MAD cutoffs, voice diagnostics, and trigger flags."""
-    hiss_voice_ratio = float(latest["Hiss_Hz"]) / max(float(latest["Mid_Hz"]), 1.0)
-    recent_db = st.session_state.history["dB"].tail(JITTER_WINDOW_ROWS)
-    db_jitter = float(recent_db.std()) if len(recent_db) >= 2 else 0.0
+def evaluate_channels(latest: pd.Series, mic_dead: bool) -> dict:
+    """Compute Median+MAD cutoffs, raw frame-to-frame dB choppiness, and channel flags."""
+    recent_raw_db = st.session_state.history["dB"].tail(CHOP_WINDOW_ROWS)
+    db_diffs = recent_raw_db.diff().abs().dropna()
+    db_chop = float(db_diffs.mean()) if not db_diffs.empty else 0.0
 
     th = st.session_state.auto_thresholds
     if th is None:
         return {
             "cutoffs": None,
-            "effective_cutoffs": None,
+            "display_cutoffs": None,
             "feature_flags": [False] * len(FEATURES),
+            "pzt1_over": False,
+            "pzt2_over": False,
+            "pzt_over": False,
+            "rms_over": False,
+            "db_over": False,
             "mid_over": False,
             "hiss_over": False,
-            "db_over": False,
-            "rms_over": False,
             "mic_over": False,
-            "pzt_over": False,
-            "mic_votes": 0,
-            "pzt_votes": 0,
-            "hiss_voice_ratio": hiss_voice_ratio,
-            "base_ratio": None,
-            "db_jitter": db_jitter,
+            "db_chop": db_chop,
+            "voice_choppy": False,
         }
 
     median = th["median"]
-    cutoffs = median + float(st.session_state.margin) * th["robust_sigma"]
+    robust_sigma = th["robust_sigma"]
+    margin = float(st.session_state.margin)
     min_db_rise = float(st.session_state.min_db_rise)
-    min_freq_pct = float(st.session_state.min_freq_pct)
+    max_chop = float(st.session_state.max_chop)
 
+    cutoffs = median + margin * robust_sigma
     pzt1_over = bool(latest["PZT1"] > cutoffs[0])
     pzt2_over = bool(latest["PZT2"] > cutoffs[1])
-    rms_over = bool(
-        latest["MIC_RMS"] > cutoffs[2] or latest["MIC_RMS"] >= median[2] * (1.0 + min_freq_pct)
-    )
-    db_over = bool(latest["dB"] >= median[3] + min_db_rise or latest["dB"] > cutoffs[3])
-    mid_over = bool(
-        latest["Mid_Hz"] > cutoffs[4] or latest["Mid_Hz"] >= median[4] * (1.0 + min_freq_pct)
-    )
-    hiss_over = bool(
-        latest["Hiss_Hz"] > cutoffs[5] or latest["Hiss_Hz"] >= median[5] * (1.0 + min_freq_pct)
-    )
+    pzt_over = pzt1_over or pzt2_over
 
-    effective_cutoffs = cutoffs.copy()
-    effective_cutoffs[2] = min(cutoffs[2], median[2] * (1.0 + min_freq_pct))
-    effective_cutoffs[3] = min(cutoffs[3], median[3] + min_db_rise)
-    effective_cutoffs[4] = min(cutoffs[4], median[4] * (1.0 + min_freq_pct))
-    effective_cutoffs[5] = min(cutoffs[5], median[5] * (1.0 + min_freq_pct))
+    if mic_dead:
+        rms_over = db_over = mid_over = hiss_over = False
+    else:
+        rms_over = bool(latest["MIC_RMS"] > cutoffs[2])
+        db_over = bool((latest["dB"] > cutoffs[3]) or (latest["dB"] >= median[3] + min_db_rise))
+        mid_over = bool(latest["Mid_Hz"] > cutoffs[4])
+        hiss_over = bool(latest["Hiss_Hz"] > cutoffs[5])
 
-    mic_votes = int(db_over) + int(mid_over) + int(hiss_over) + int(rms_over)
-    pzt_votes = int(pzt1_over) + int(pzt2_over)
-    base_ratio = float(median[5]) / max(float(median[4]), 1.0)
+    mic_over = rms_over or db_over or mid_over or hiss_over
+    voice_choppy = (not mic_dead) and (not pzt_over) and (not hiss_over) and (db_chop > max_chop)
+
+    display_cutoffs = cutoffs.copy()
+    display_cutoffs[3] = min(cutoffs[3], median[3] + min_db_rise)
 
     return {
         "cutoffs": cutoffs,
-        "effective_cutoffs": effective_cutoffs,
+        "display_cutoffs": display_cutoffs,
         "feature_flags": [pzt1_over, pzt2_over, rms_over, db_over, mid_over, hiss_over],
+        "pzt1_over": pzt1_over,
+        "pzt2_over": pzt2_over,
+        "pzt_over": pzt_over,
+        "rms_over": rms_over,
+        "db_over": db_over,
         "mid_over": mid_over,
         "hiss_over": hiss_over,
-        "db_over": db_over,
-        "rms_over": rms_over,
-        "mic_over": mic_votes >= 1,
-        "pzt_over": pzt_votes >= 1,
-        "mic_votes": mic_votes,
-        "pzt_votes": pzt_votes,
-        "hiss_voice_ratio": hiss_voice_ratio,
-        "base_ratio": base_ratio,
-        "db_jitter": db_jitter,
+        "mic_over": mic_over,
+        "db_chop": db_chop,
+        "voice_choppy": voice_choppy,
     }
 
 
-def collect_triggered_channels(flags: dict) -> list[str]:
-    """Return human-readable names of all channels currently above threshold."""
-    labels = [
-        ("mid_over", "Mid Band"),
-        ("hiss_over", "Hiss Band"),
-        ("db_over", "Mic dB"),
-        ("rms_over", "Mic RMS"),
-        ("pzt_over", "PZT Vibration"),
-    ]
-    return [label for key, label in labels if flags.get(key)]
-
-
-def evaluate_detection(latest: pd.Series, spatial: dict, flags: dict) -> tuple[str, str, str]:
-    """Run voice-filtered dual-path leak detection with 2-frame release hysteresis."""
+def evaluate_detection(
+    latest: pd.Series, spatial: dict, flags: dict, mic_dead: bool
+) -> tuple[str, str, str, float | None]:
+    """Evaluate 4 detection paths with anti-flicker release hysteresis."""
     x_live = latest[FEATURES].values.astype(float).reshape(1, -1)
-    triggered = collect_triggered_channels(flags)
-    mic_votes = flags["mic_votes"]
-    pzt_votes = flags["pzt_votes"]
-    hiss_over = flags["hiss_over"]
-    mid_over = flags["mid_over"]
-    pzt_over = flags["pzt_over"]
-    hiss_voice_ratio = flags["hiss_voice_ratio"]
-    base_ratio = flags["base_ratio"]
-    db_jitter = flags["db_jitter"]
-
-    max_jitter = float(st.session_state.max_speech_jitter)
-    ratio_ok = True if base_ratio is None else (
-        hiss_voice_ratio >= SPEECH_HISS_VOICE_RATIO_FACTOR * base_ratio
-    )
-    voice_noise = (not pzt_over) and (
-        (db_jitter > max_jitter) or (mid_over and not ratio_ok)
-    )
-
-    rf_hit = False
     mode_note = f"Mode: {st.session_state.sensitivity_mode}"
-    body_txt = "Turn the motor ON with the tap closed, then click 1. Train Normal (20s) in the sidebar."
 
+    smooth_rf_prob = None
+    rf_hit = False
     if st.session_state.rf_model is not None:
-        prob = float(st.session_state.rf_model.predict_proba(x_live)[0][1])
+        raw_prob = float(st.session_state.rf_model.predict_proba(x_live)[0][1])
+        st.session_state.rf_prob_history = (
+            st.session_state.rf_prob_history + [raw_prob]
+        )[-RF_SMOOTH_WINDOW:]
+        smooth_rf_prob = float(np.mean(st.session_state.rf_prob_history))
         rf_thresh = float(st.session_state.rf_thresh)
-        mode_note = f"Supervised Confidence: {prob * 100:.0f}% | {mode_note}"
-        if prob >= rf_thresh and not voice_noise:
-            rf_hit = True
-            if not triggered:
-                triggered = ["Leak signature matched"]
+        rf_hit = (smooth_rf_prob >= rf_thresh) and (not flags["voice_choppy"])
 
-    if st.session_state.iso_model is None and st.session_state.rf_model is None:
-        st.session_state.leak_active = False
-        st.session_state.leak_streak = 0
-        st.session_state.mic_leak_streak = 0
-        st.session_state.normal_streak = 0
-        return "info", "Calibration Needed", body_txt
+    th = st.session_state.auto_thresholds
+    if th is None and st.session_state.rf_model is None:
+        st.session_state.is_leaking = False
+        st.session_state.rf_streak = 0
+        st.session_state.cross_streak = 0
+        st.session_state.pzt_streak = 0
+        st.session_state.mic_streak = 0
+        st.session_state.clear_streak = 0
+        return (
+            "info",
+            "Calibration Needed",
+            "Turn the motor ON with the tap closed, then click 1. Train Normal (20s) in the sidebar.",
+            smooth_rf_prob,
+        )
 
-    if voice_noise:
-        st.session_state.mic_leak_streak = 0
+    # Path 1: Supervised RandomForest (2 frames)
+    st.session_state.rf_streak = st.session_state.rf_streak + 1 if rf_hit else 0
 
-    # Path A (Fast, 2 frames): Cross-modal (Hiss or Mid) + PZT confirmation, or RF hit without voice noise
-    path_a_raw = ((hiss_over or mid_over) and pzt_over) or rf_hit
-    if path_a_raw:
-        st.session_state.leak_streak += 1
+    # Path 2: Cross-Modal Mic + PZT (2 frames)
+    path2_raw = flags["mic_over"] and flags["pzt_over"]
+    st.session_state.cross_streak = st.session_state.cross_streak + 1 if path2_raw else 0
+
+    # Path 3: Sustained PZT Vibration (3 frames; works even when mic is quiet or dead)
+    path3_raw = False
+    if th is not None:
+        strong_margin = float(st.session_state.margin) + 0.5
+        strong_pzt = th["median"][:2] + strong_margin * th["robust_sigma"][:2]
+        path3_raw = (
+            (flags["pzt1_over"] and flags["pzt2_over"])
+            or (float(latest["PZT1"]) > strong_pzt[0])
+            or (float(latest["PZT2"]) > strong_pzt[1])
+        )
+    st.session_state.pzt_streak = st.session_state.pzt_streak + 1 if path3_raw else 0
+
+    # Path 4: Sustained Mic Small Leak (mic_persist frames)
+    path4_raw = (
+        (not mic_dead)
+        and (not flags["voice_choppy"])
+        and (
+            flags["hiss_over"]
+            or (flags["db_over"] and (flags["mid_over"] or flags["rms_over"]))
+        )
+    )
+    st.session_state.mic_streak = st.session_state.mic_streak + 1 if path4_raw else 0
+
+    mic_persist = int(st.session_state.mic_persist)
+    active_paths = []
+    if st.session_state.rf_streak >= 2:
+        active_paths.append(f"RF ({smooth_rf_prob * 100:.0f}%)")
+    if st.session_state.cross_streak >= 2:
+        active_paths.append("Cross-Modal Mic+PZT")
+    if st.session_state.pzt_streak >= 3:
+        active_paths.append("Sustained PZT")
+    if st.session_state.mic_streak >= mic_persist:
+        active_paths.append("Sustained Mic")
+
+    any_raw = rf_hit or path2_raw or path3_raw or path4_raw
+    if active_paths:
+        st.session_state.is_leaking = True
+        st.session_state.clear_streak = 0
+        st.session_state.last_leak_reasons = ", ".join(active_paths)
+    elif any_raw:
+        st.session_state.clear_streak = 0
     else:
-        st.session_state.leak_streak = 0
+        st.session_state.clear_streak += 1
+        if st.session_state.is_leaking and st.session_state.clear_streak >= CLEAR_NORMAL_FRAMES:
+            st.session_state.is_leaking = False
 
-    # Path B (Voice-proof Mic-Primary): Hiss over cutoff, not voice noise, Hiss/Voice ratio >= 0.85 * base
-    path_b_raw = (not pzt_over) and (not rf_hit) and hiss_over and (not voice_noise) and ratio_ok
-    if path_b_raw:
-        st.session_state.mic_leak_streak += 1
-    elif not path_a_raw:
-        st.session_state.mic_leak_streak = 0
-
-    mic_persist = int(st.session_state.mic_persist_frames)
-    any_raw = path_a_raw or path_b_raw
-    if any_raw:
-        st.session_state.normal_streak = 0
-        st.session_state.last_leak_reasons = (
-            ", ".join(triggered) if triggered else "Acoustic threshold exceeded"
+    if st.session_state.is_leaking:
+        body = (
+            f"Path: {st.session_state.last_leak_reasons} | Method: {spatial['method']} | "
+            f"Closer: {spatial['closer_sensor']} | dB Chop: {flags['db_chop']:.2f} | {mode_note}"
         )
-        if (
-            st.session_state.leak_streak >= FAST_CONFIRM_FRAMES
-            or st.session_state.mic_leak_streak >= mic_persist
-        ):
-            st.session_state.leak_active = True
+        return "error", "LEAK DETECTED", body, smooth_rf_prob
+
+    if flags["voice_choppy"] and (flags["mic_over"] or smooth_rf_prob is not None):
+        body = (
+            f"Choppy speech / transient noise ignored "
+            f"(dB chop {flags['db_chop']:.2f} > {float(st.session_state.max_chop):.1f}) | {mode_note}"
+        )
+    elif mic_dead:
+        body = f"Monitoring in PZT vibration mode (INMP441 mic offline) | {mode_note}"
     else:
-        st.session_state.normal_streak += 1
-        if st.session_state.leak_active and st.session_state.normal_streak >= CLEAR_LEAK_FRAMES:
-            st.session_state.leak_active = False
+        body = f"All sensors within calibrated baseline | {mode_note}"
 
-    if st.session_state.leak_active:
-        reasons_txt = st.session_state.last_leak_reasons or "Acoustic anomaly"
-        leak_body = (
-            f"Triggered: {reasons_txt} | Votes: {mic_votes} mic, {pzt_votes} PZT | "
-            f"Hiss/Voice: {hiss_voice_ratio:.2f} | dB Jitter: {db_jitter:.2f} | "
-            f"Method: {spatial['method']} | Closer: {spatial['closer_sensor']} | {mode_note}"
-        )
-        return "error", "LEAK DETECTED", leak_body
-
-    if voice_noise and (flags["mic_over"] or db_jitter > max_jitter):
-        body_txt = (
-            f"Voice / ambient room sound ignored "
-            f"(Hiss/Voice {hiss_voice_ratio:.2f}, Jitter {db_jitter:.2f} dB) | {mode_note}"
-        )
-    elif pzt_votes >= 1 and mic_votes == 0:
-        body_txt = f"Isolated PZT spike ignored (mic channels normal) | {mode_note}"
-    elif flags["mic_over"] and not hiss_over and not pzt_over:
-        body_txt = (
-            f"Voice / ambient room sound ignored (no high-frequency Hiss confirmation) | {mode_note}"
-        )
-    elif path_b_raw:
-        body_txt = (
-            f"Steady high-frequency hiss ({st.session_state.mic_leak_streak}/{mic_persist} frames) | "
-            f"{mode_note}"
-        )
-    else:
-        body_txt = f"All sensors within calibrated baseline | {mode_note}"
-
-    return "success", "NORMAL - No Leak Detected", body_txt
+    return "success", "NORMAL - No Leak Detected", body, smooth_rf_prob
 
 
 def render_status_banner(level: str, title: str, body: str) -> None:
@@ -549,12 +536,16 @@ def render_status_banner(level: str, title: str, body: str) -> None:
 
 
 def render_metrics_and_comparison(
-    latest: pd.Series, spatial: dict, flags: dict, smoothed_df: pd.DataFrame
+    latest: pd.Series,
+    spatial: dict,
+    flags: dict,
+    smoothed_df: pd.DataFrame,
+    smooth_rf_prob: float | None,
 ) -> None:
-    """Render diagnostic metric cards, Sensor 32 vs 34 table, Live Trigger Check, and charts."""
+    """Render metric rows, Sensor 32 vs 34 table, Live Trigger Check, and line charts."""
     th = st.session_state.auto_thresholds
-    db_delta = f"{latest['dB'] - th['median'][3]:+.1f} dB vs normal" if th is not None else None
-    mid_delta = f"{latest['Mid_Hz'] - th['median'][4]:+.1f} vs normal" if th is not None else None
+    db_delta = f"{latest['dB'] - th['median'][3]:+.1f} dB vs median" if th is not None else None
+    mid_delta = f"{latest['Mid_Hz'] - th['median'][4]:+.1f} vs median" if th is not None else None
 
     r1c1, r1c2, r1c3, r1c4 = st.columns(4)
     r1c1.metric("Sensor 32 (PZT 1)", f"{latest['PZT1']:.1f}", border=True, height="stretch")
@@ -569,13 +560,12 @@ def render_metrics_and_comparison(
     )
     r1c4.metric("Hiss Band (High-Freq)", f"{latest['Hiss_Hz']:.1f}", border=True, height="stretch")
 
-    base_ratio = flags["base_ratio"]
-    ratio_delta = (
-        f"Min {SPEECH_HISS_VOICE_RATIO_FACTOR * base_ratio:.2f} (85% base)"
-        if base_ratio is not None
-        else None
+    rf_val = f"{smooth_rf_prob * 100:.0f}%" if smooth_rf_prob is not None else "Not Trained"
+    rf_delta = (
+        f"Cutoff {float(st.session_state.rf_thresh) * 100:.0f}%"
+        if smooth_rf_prob is not None
+        else "Run 1 & 2 to enable"
     )
-    max_jitter = float(st.session_state.max_speech_jitter)
 
     r2c1, r2c2, r2c3, r2c4 = st.columns(4)
     r2c1.metric(
@@ -587,17 +577,17 @@ def render_metrics_and_comparison(
         height="stretch",
     )
     r2c2.metric(
-        "Hiss/Voice Ratio",
-        f"{flags['hiss_voice_ratio']:.2f}",
-        ratio_delta,
+        "dB Chop (Speech Filter)",
+        f"{flags['db_chop']:.2f} dB",
+        f"Max {float(st.session_state.max_chop):.1f} dB",
         delta_color="off",
         border=True,
         height="stretch",
     )
     r2c3.metric(
-        "dB Jitter (8-Frame Std)",
-        f"{flags['db_jitter']:.2f} dB",
-        f"Max {max_jitter:.1f} dB",
+        "RF Confidence",
+        rf_val,
+        rf_delta,
         delta_color="off",
         border=True,
         height="stretch",
@@ -639,13 +629,14 @@ def render_metrics_and_comparison(
     if th is not None:
         st.subheader("Live Trigger Check")
         live_vals = latest[FEATURES].values.astype(float)
-        eff_cutoffs = flags["effective_cutoffs"]
+        disp_cutoffs = flags["display_cutoffs"]
         st.dataframe(
             pd.DataFrame({
                 "Feature": FEATURES,
                 "Live": np.round(live_vals, 2),
                 "Normal Median": np.round(th["median"], 2),
-                "Cutoff": np.round(eff_cutoffs, 2),
+                "Cutoff": np.round(disp_cutoffs, 2),
+                "Delta vs Median": np.round(live_vals - th["median"], 2),
                 "Triggered": ["YES" if trig else "NO" for trig in flags["feature_flags"]],
             }),
             width="stretch",
@@ -673,7 +664,7 @@ def render_metrics_and_comparison(
 
 
 def handle_calibration_timer() -> None:
-    """Update the 20-second calibration timer and fit ML models on completion."""
+    """Update the 20-second calibration timer and fit models on completion."""
     if st.session_state.train_mode is None:
         return
 
@@ -735,23 +726,25 @@ def live_monitor() -> None:
     handle_calibration_timer()
 
     latest = smoothed_df.iloc[-1]
-    th = st.session_state.auto_thresholds
-    if th is not None and float(latest["dB"]) < float(th["median"][3]) - BASELINE_MISMATCH_DB:
+    mic_dead = bool(latest["MIC_RMS"] < 0.5 and latest["dB"] < 1.0)
+    st.session_state.mic_dead = mic_dead
+    if mic_dead:
         st.warning(
-            f"Live mic level ({latest['dB']:.1f} dB) is more than 10 dB below the calibrated "
-            f"normal median ({th['median'][3]:.1f} dB). Click Reset Calibration in the sidebar "
-            "and re-run 1. Train Normal (20s).",
-            title="Baseline Mismatch Detected",
+            "Mic reading 0.0 - running in PZT vibration mode; check INMP441 wiring",
+            title="INMP441 Mic Offline",
         )
 
-    flags = evaluate_feature_triggers(latest)
+    flags = evaluate_channels(latest, mic_dead)
     spatial = compute_spatial(smoothed_df, latest, flags["hiss_over"])
 
+    smooth_rf_prob = None
     if st.session_state.train_mode is None:
-        level, title, body = evaluate_detection(latest, spatial, flags)
+        level, title, body, smooth_rf_prob = evaluate_detection(
+            latest, spatial, flags, mic_dead
+        )
         render_status_banner(level, title, body)
 
-    render_metrics_and_comparison(latest, spatial, flags, smoothed_df)
+    render_metrics_and_comparison(latest, spatial, flags, smoothed_df, smooth_rf_prob)
 
 
 init_session_state()
